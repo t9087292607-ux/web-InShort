@@ -52,8 +52,48 @@ POSITIVE_KEYWORDS = [
     "эмоциональн",
     "смешн",
     "супер",
+    "прекрасн",
+    "замечательн",
+    "чудесн",
+    "безупречн",
+    "идеальн",
+    "совершенн",
+    "невероятн",
+    "потрясающ",
+    "восхитительн",
+    "изумительн",
+    "блестящ",
+    "гениальн",
+    "проникновен",
+    "искренн",
+    "настоящ",
+    "качествен",
+    "достойн",
+    "заслужен",
+    "ценн",
+    "полезн",
+    "понятн",
+    "легко чита",
+    "читается",
+    "драйв",
+    "адреналин",
+    "цепля",
+    "затягива",
+    "не оторв",
+    "досмотр",
+    "перечита",
+    "хочется еще",
+    "советую",
+    "советуют",
+    "однозначно рекоменд",
+    "обязательно к прочтению",
+    "шедевр",
+    "лайк",
+    "топ",
+    "крут",
+    "огонь",
+    "кайф",
 ]
-
 
 NEGATIVE_KEYWORDS = [
     "скучн",
@@ -83,6 +123,48 @@ NEGATIVE_KEYWORDS = [
     "пуст",
     "перегруж",
     "скатил",
+    "отвратительн",
+    "ужасн",
+    "отврат",
+    "тоск",
+    "раздража",
+    "бесят",
+    "выброс",
+    "мусор",
+    "халтур",
+    "бездарн",
+    "примитивн",
+    "наивн",
+    "нелогичн",
+    "неубедительн",
+    "картонные геро",
+    "шаблонн",
+    "избит",
+    "занудн",
+    "вод",
+    "вода в тексте",
+    "много воды",
+    "растянут",
+    "затянуто",
+    "скучноват",
+    "не тронул",
+    "не зацепил",
+    "не впечатлил",
+    "ожидал больше",
+    "не оправдал",
+    "разочарование",
+    "испортил",
+    "испорчен",
+    "отстой",
+    "жалк",
+    "слабо",
+    "никак",
+    "ни о чем",
+    "пустая трата",
+    "не советую",
+    "не рекоменд",
+    "пропустите",
+    "мимо",
 ]
 
 
@@ -237,6 +319,159 @@ def is_same_domain(url: str, domain: str) -> bool:
         return urlparse(url).netloc.endswith(domain)
     except Exception:
         return False
+
+
+# Words allowed in result title in addition to our title/author (e.g. volume)
+_VOLUME_WORDS = {"том", "часть", "книга", "томъ", "выпуск", "тома", "части", "книги"}
+
+
+def _title_author_tokens(title: str, author: str) -> Tuple[List[str], List[str]]:
+    """Normalized words from title and author, separately."""
+    def tok(s: str) -> List[str]:
+        return [w for w in re.split(r"[\s,]+", normalize_text(s)) if len(w) > 1]
+    return tok(title), tok(author)
+
+
+def _query_tokens(title: str, author: str) -> List[str]:
+    """Normalized words from title and author for matching."""
+    t, a = _title_author_tokens(title, author)
+    return t + a
+
+
+def _strict_book_score(
+    our_title_tokens: List[str],
+    our_author_tokens: List[str],
+    result_title: str,
+    result_author: str,
+    result_url: str = "",
+) -> Optional[int]:
+    """
+    Score how well a result matches the exact book (title + author).
+    Returns None if match is not good enough (wrong book).
+    - All our title words must appear in result title (or our title is short and appears in result).
+    - At least one author token must appear in result author.
+    - Penalize if result title has many words not in our query (avoid "Притчи, легенды..." for "1984").
+    """
+    rt = normalize_text(result_title)
+    ra = normalize_text(result_author)
+    ru = normalize_text(result_url)
+    hay = f"{rt} {ra} {ru}"
+
+    # All title tokens must be present in result (or result is our title + volume)
+    if our_title_tokens:
+        title_ok = all(t in rt or t in ru for t in our_title_tokens)
+        if not title_ok:
+            return None
+    # At least one author token must be present
+    if our_author_tokens:
+        author_ok = any(t in ra or t in hay for t in our_author_tokens)
+        if not author_ok:
+            return None
+
+    # Penalize result title with too many "extra" words (not in our title/author/volume)
+    our_set = set(our_title_tokens) | set(our_author_tokens) | _VOLUME_WORDS
+    result_title_words = [w for w in re.split(r"[\s,]+", rt) if len(w) > 1]
+    extra = [w for w in result_title_words if w not in our_set and not w.isdigit()]
+    # Allow up to 2 extra words (e.g. subtitle); more suggests wrong book
+    if len(extra) > 2:
+        return None
+
+    score = len(our_title_tokens) + 2 * len(our_author_tokens)
+    score += sum(1 for t in our_title_tokens if t in rt)
+    score += 2 * sum(1 for t in our_author_tokens if t in ra)
+    return score
+
+
+def _strict_card_score(
+    our_title_tokens: List[str],
+    our_author_tokens: List[str],
+    card_text: str,
+    link_url: str = "",
+    max_extra_words: int = 3,
+) -> Optional[int]:
+    """
+    Strict score for a single card text (e.g. from HTML).
+    Card must contain all title tokens and at least one author token;
+    penalize too many extra words (use max_extra_words=2 for stricter match).
+    """
+    ct = normalize_text(card_text)
+    cu = normalize_text(link_url)
+    hay = f"{ct} {cu}"
+    if our_title_tokens and not all(t in hay for t in our_title_tokens):
+        return None
+    if our_author_tokens and not any(t in hay for t in our_author_tokens):
+        return None
+    our_set = set(our_title_tokens) | set(our_author_tokens) | _VOLUME_WORDS
+    words = [w for w in re.split(r"[\s,]+", ct) if len(w) > 1]
+    extra = [w for w in words if w not in our_set and not w.isdigit()]
+    if len(extra) > max_extra_words:
+        return None
+    score = sum(1 for t in our_title_tokens if t in ct) + 2 * sum(1 for t in our_author_tokens if t in ct)
+    score += sum(1 for t in our_title_tokens if t in cu) + sum(1 for t in our_author_tokens if t in cu)
+    return score
+
+
+def _link_and_parent_text(soup_tag) -> str:
+    """Link text plus parent/grandparent text to capture card title and author."""
+    text = (soup_tag.get_text(" ", strip=True) or "").strip()
+    parent = soup_tag.parent
+    if parent and parent.name:
+        parent_text = (parent.get_text(" ", strip=True) or "").strip()
+        if len(parent_text) > len(text):
+            text = parent_text
+        grandparent = parent.parent
+        if grandparent and grandparent.name:
+            gp_text = (grandparent.get_text(" ", strip=True) or "").strip()
+            if len(gp_text) > len(text) and len(gp_text) < 500:
+                text = gp_text
+    return normalize_text(text)
+
+
+def _link_and_parent_text_only(soup_tag) -> str:
+    """Link text plus parent only (no grandparent), to avoid merging neighbouring cards."""
+    text = (soup_tag.get_text(" ", strip=True) or "").strip()
+    parent = soup_tag.parent
+    if parent and parent.name:
+        parent_text = (parent.get_text(" ", strip=True) or "").strip()
+        if len(parent_text) > len(text):
+            text = parent_text
+    return normalize_text(text)
+
+
+def pick_chitai_book_link(html: str, title: str, author: str) -> Optional[str]:
+    """
+    Pick the book link from Chitai-Gorod search that strictly matches title + author.
+    """
+    base_url = "https://www.chitai-gorod.ru/"
+    domain = "www.chitai-gorod.ru"
+    soup = BeautifulSoup(html, "lxml")
+    our_t, our_a = _title_author_tokens(title, author)
+    candidates: List[Tuple[int, str]] = []
+
+    for a in soup.select("a[href]"):
+        href = (a.get("href") or "").strip()
+        if not href or href.startswith("#"):
+            continue
+        full = urljoin(base_url, href)
+        if not is_same_domain(full, domain):
+            continue
+        if "/product/" not in full and "/books/" not in full and "/catalog/" not in full:
+            continue
+        if len(full) < 15:
+            continue
+
+        card_text = _link_and_parent_text(a)
+        if len(card_text) < 3:
+            continue
+
+        score = _strict_card_score(our_t, our_a, card_text, full)
+        if score is not None:
+            candidates.append((score, full))
+
+    if not candidates:
+        return None
+    candidates.sort(key=lambda x: (-x[0], x[1]))
+    return candidates[0][1]
 
 
 def pick_first_relevant_link(
@@ -428,73 +663,26 @@ def _collect_reviews_from_pages(
     return collected[:limit], None
 
 
-def fetch_litres_reviews(title: str, author: str, limit: int = 20) -> Tuple[List[str], Optional[str]]:
+def _build_search_query(title: str, author: str) -> str:
+    """Search query: only book title and author, no extra words (volume number is in title if needed)."""
+    return f"{title.strip()} {author.strip()}".strip()
+
+
+def fetch_chitai_reviews(title: str, author: str, limit: int = 20) -> Tuple[List[str], Optional[str], Optional[str]]:
     session = make_session()
-    q = quote_plus(f"{title} {author}".strip())
-    search_url = f"https://www.litres.ru/search/?q={q}"
-    search_html, err = safe_get(session, search_url)
-    if err or not search_html:
-        return [], f"Литрес: не удалось открыть поиск ({err})."
-
-    book_url = pick_first_relevant_link(
-        base_url="https://www.litres.ru/",
-        html=search_html,
-        domain="www.litres.ru",
-        prefer_substrings=["/book/", "/audiobook/", "/audiobook-"],
-        query_tokens=[title, author],
-    )
-    if not book_url:
-        return [], "Литрес: не удалось найти страницу книги по запросу."
-
-    base = book_url.rstrip("/") + "/"
-    review_pages = [
-        base,
-        urljoin(base, "otzivi/"),
-        urljoin(base, "reviews/"),
-    ]
-
-    # 1–2 страницы (если сайт отдаёт параметр page)
-    for p in [2]:
-        review_pages.append(review_pages[1].rstrip("/") + f"/?page={p}")
-
-    selectors = [
-        # более точные попытки
-        "[data-testid='review-text']",
-        "[data-testid*='review'][data-testid*='text']",
-        "[class*='review'][class*='text']",
-        "[class*='Review'][class*='text']",
-        "[class*='review__text']",
-        # fallback (осторожно)
-        "article",
-    ]
-
-    reviews, last_err = _collect_reviews_from_pages(session, review_pages, selectors, limit=limit)
-    if not reviews:
-        if last_err:
-            return [], f"Литрес: не удалось получить отзывы ({last_err})."
-        return [], "Литрес: отзывы не найдены (возможно, они подгружаются скриптами или требуют авторизации)."
-    return reviews[:limit], None
-
-
-def fetch_chitai_reviews(title: str, author: str, limit: int = 20) -> Tuple[List[str], Optional[str]]:
-    session = make_session()
-    q = quote_plus(f"{title} {author}".strip())
+    query = _build_search_query(title, author)
+    q = quote_plus(query)
     search_url = f"https://www.chitai-gorod.ru/search?phrase={q}"
     search_html, err = safe_get(session, search_url)
     if err or not search_html:
-        return [], f"Читай‑Город: не удалось открыть поиск ({err})."
+        return [], f"Читай‑Город: не удалось открыть поиск ({err}).", None
 
-    book_url = pick_first_relevant_link(
-        base_url="https://www.chitai-gorod.ru/",
-        html=search_html,
-        domain="www.chitai-gorod.ru",
-        prefer_substrings=["/product/", "/books/", "/catalog/"],
-        query_tokens=[title, author],
-    )
+    book_url = pick_chitai_book_link(search_html, title, author)
     if not book_url:
-        return [], "Читай‑Город: не удалось найти страницу книги по запросу."
+        return [], "Читай‑Город: не удалось найти страницу книги по запросу (уточните название и автора).", None
 
     base = book_url.rstrip("/") + "/"
+    reviews_link = base + "?tab=reviews" if "?" not in base else base + "&tab=reviews"
     review_pages = [
         base,
         base + "?tab=reviews",
@@ -517,9 +705,163 @@ def fetch_chitai_reviews(title: str, author: str, limit: int = 20) -> Tuple[List
     reviews, last_err = _collect_reviews_from_pages(session, review_pages, selectors, limit=limit)
     if not reviews:
         if last_err:
-            return [], f"Читай‑Город: не удалось получить отзывы ({last_err})."
-        return [], "Читай‑Город: отзывы не найдены (возможно, они подгружаются скриптами)."
-    return reviews[:limit], None
+            return [], f"Читай‑Город: не удалось получить отзывы ({last_err}).", book_url
+        return [], "Читай‑Город: отзывы не найдены (возможно, они подгружаются скриптами).", book_url
+    return reviews[:limit], None, reviews_link
+
+
+def pick_labirint_book_link(html: str, title: str, author: str) -> Optional[str]:
+    """
+    Pick book link from Labirint search. Only the actual book: strict match
+    (all title words + at least one author word in card; max 2 extra words).
+    No fallback to avoid taking reviews from other books with same words.
+    """
+    base_url = "https://www.labirint.ru/"
+    domain = "www.labirint.ru"
+    soup = BeautifulSoup(html, "lxml")
+    our_t, our_a = _title_author_tokens(title, author)
+    candidates: List[Tuple[int, str]] = []
+
+    for a in soup.select("a[href]"):
+        href = (a.get("href") or "").strip()
+        if not href or href.startswith("#") or "javascript" in href:
+            continue
+        full = urljoin(base_url, href)
+        if not is_same_domain(full, domain):
+            continue
+        if "/books/" not in full:
+            continue
+        if len(full) < 20:
+            continue
+
+        card_text = _link_and_parent_text_only(a)
+        if len(card_text) < 2:
+            continue
+
+        score = _strict_card_score(our_t, our_a, card_text, full, max_extra_words=2)
+        if score is not None:
+            candidates.append((score, full))
+
+    if not candidates:
+        return None
+    candidates.sort(key=lambda x: (-x[0], x[1]))
+    return candidates[0][1]
+
+
+def fetch_labirint_reviews(title: str, author: str, limit: int = 20) -> Tuple[List[str], Optional[str], Optional[str]]:
+    session = make_session()
+    query = _build_search_query(title, author)
+    q = quote_plus(query)
+    search_url = f"https://www.labirint.ru/search/{q}/"
+    search_html, err = safe_get(session, search_url)
+    if err or not search_html:
+        return [], f"Лабиринт: не удалось открыть поиск ({err}).", None
+
+    book_url = pick_labirint_book_link(search_html, title, author)
+    if not book_url:
+        return [], "Лабиринт: не удалось найти страницу книги по запросу.", None
+
+    base = book_url.rstrip("/") + "/"
+    review_pages = [
+        base,
+        urljoin(base, "reviews/"),
+        base + "?tab=reviews",
+    ]
+    selectors = [
+        "[data-testid='review-text']",
+        "[class*='review'][class*='text']",
+        "[class*='Review'][class*='text']",
+        "[class*='recenz']",
+        "[class*='opinion']",
+        "article",
+        ".review-text",
+        ".review__text",
+    ]
+
+    reviews, last_err = _collect_reviews_from_pages(session, review_pages, selectors, limit=limit)
+    if not reviews:
+        return [], "Лабиринт: отзывы не найдены или подгружаются скриптами.", book_url
+    return reviews[:limit], None, base
+
+
+def pick_mybook_book_link(html: str, title: str, author: str) -> Optional[str]:
+    """Pick book link from MyBook search (links like /author/.../book-slug/)."""
+    base_url = "https://mybook.ru/"
+    domain = "mybook.ru"
+    soup = BeautifulSoup(html, "lxml")
+    our_t, our_a = _title_author_tokens(title, author)
+    candidates: List[Tuple[int, str]] = []
+
+    for a in soup.select("a[href]"):
+        href = (a.get("href") or "").strip()
+        if not href or href.startswith("#"):
+            continue
+        full = urljoin(base_url, href)
+        if not is_same_domain(full, domain):
+            continue
+        if "/author/" not in full or "/search" in full or "/series/" in full:
+            continue
+        parts = full.rstrip("/").split("/")
+        if len(parts) < 5:
+            continue
+
+        card_text = _link_and_parent_text(a)
+        if len(card_text) < 2:
+            continue
+
+        score = _strict_card_score(our_t, our_a, card_text, full)
+        if score is not None:
+            candidates.append((score, full))
+
+    if not candidates:
+        for a in soup.select("a[href]"):
+            href = (a.get("href") or "").strip()
+            if not href or "/author/" not in href or "/search" in href:
+                continue
+            full = urljoin(base_url, href)
+            if not is_same_domain(full, domain):
+                continue
+            text = normalize_text(a.get_text(" ", strip=True) + " " + full)
+            if any(t in text for t in our_t + our_a):
+                return full
+    if not candidates:
+        return None
+    candidates.sort(key=lambda x: (-x[0], x[1]))
+    return candidates[0][1]
+
+
+def fetch_mybook_reviews(title: str, author: str, limit: int = 20) -> Tuple[List[str], Optional[str], Optional[str]]:
+    session = make_session()
+    query = _build_search_query(title, author)
+    q = quote_plus(query)
+    search_url = f"https://mybook.ru/search/books/?q={q}"
+    search_html, err = safe_get(session, search_url)
+    if err or not search_html:
+        return [], f"MyBook: не удалось открыть поиск ({err}).", None
+
+    book_url = pick_mybook_book_link(search_html, title, author)
+    if not book_url:
+        return [], "MyBook: не удалось найти страницу книги по запросу.", None
+
+    base = book_url.rstrip("/") + "/"
+    review_pages = [
+        base,
+        base + "reviews/",
+        base + "?tab=reviews",
+    ]
+    selectors = [
+        "[data-testid='review-text']",
+        "[class*='review'][class*='text']",
+        "[class*='Review'][class*='text']",
+        "article",
+        ".review-text",
+        ".review__text",
+    ]
+
+    reviews, last_err = _collect_reviews_from_pages(session, review_pages, selectors, limit=limit)
+    if not reviews:
+        return [], "MyBook: отзывы не найдены или подгружаются скриптами.", book_url
+    return reviews[:limit], None, base
 
 
 def count_keyword_hits(text: str, keywords: List[str]) -> int:
@@ -686,22 +1028,33 @@ def analyze():
             author=author,
             positives=cached.get("positives", []),
             negatives=cached.get("negatives", []),
-            litres_count=cached.get("litres_count", 0),
             chitai_count=cached.get("chitai_count", 0),
+            labirint_count=cached.get("labirint_count", 0),
+            mybook_count=cached.get("mybook_count", 0),
+            chitai_url=cached.get("chitai_url"),
+            labirint_url=cached.get("labirint_url"),
+            mybook_url=cached.get("mybook_url"),
             warnings=cached.get("warnings", []),
-            cache_status="попадание",
         )
 
     warnings: List[str] = []
-    litres_reviews, litres_err = fetch_litres_reviews(title, author, limit=20)
-    if litres_err:
-        warnings.append(litres_err)
-
-    chitai_reviews, chitai_err = fetch_chitai_reviews(title, author, limit=20)
+    chitai_reviews, chitai_err, chitai_url = fetch_chitai_reviews(title, author, limit=20)
     if chitai_err:
         warnings.append(chitai_err)
 
-    combined = (litres_reviews or []) + (chitai_reviews or [])
+    labirint_reviews, labirint_err, labirint_url = fetch_labirint_reviews(title, author, limit=20)
+    if labirint_err:
+        warnings.append(labirint_err)
+
+    mybook_reviews, mybook_err, mybook_url = fetch_mybook_reviews(title, author, limit=20)
+    if mybook_err:
+        warnings.append(mybook_err)
+
+    combined = (
+        (chitai_reviews or [])
+        + (labirint_reviews or [])
+        + (mybook_reviews or [])
+    )
     if not combined:
         positives, negatives = [], []
         warnings.append("Отзывы не найдены: попробуйте уточнить запрос (например, добавить имя/фамилию автора полностью).")
@@ -713,8 +1066,12 @@ def analyze():
     payload = {
         "positives": positives,
         "negatives": negatives,
-        "litres_count": len(litres_reviews),
-        "chitai_count": len(chitai_reviews),
+        "chitai_count": len(chitai_reviews or []),
+        "labirint_count": len(labirint_reviews or []),
+        "mybook_count": len(mybook_reviews or []),
+        "chitai_url": chitai_url,
+        "labirint_url": labirint_url,
+        "mybook_url": mybook_url,
         "warnings": warnings,
         "created_at_iso": datetime.utcnow().isoformat() + "Z",
     }
@@ -726,10 +1083,13 @@ def analyze():
         author=author,
         positives=positives,
         negatives=negatives,
-        litres_count=len(litres_reviews),
-        chitai_count=len(chitai_reviews),
+        chitai_count=len(chitai_reviews or []),
+        labirint_count=len(labirint_reviews or []),
+        mybook_count=len(mybook_reviews or []),
+        chitai_url=chitai_url,
+        labirint_url=labirint_url,
+        mybook_url=mybook_url,
         warnings=warnings,
-        cache_status="промах",
     )
 
 
